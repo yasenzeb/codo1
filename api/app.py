@@ -573,6 +573,29 @@ def setup_webhook_api():
     return jsonify(set_telegram_webhook("%s://%s/api/telegram-webhook" % (scheme, host)))
 
 
+@app.route("/api/admin/bot-info", methods=["GET"])
+def bot_info_api():
+    blocked = require_admin()
+    if blocked:
+        return blocked
+    cfg = load_config()
+    if not cfg["bot_token"]:
+        return jsonify({"ok": False, "error": "TELEGRAM_BOT_TOKEN is not set"}), 400
+    try:
+        res = requests.get("https://api.telegram.org/bot%s/getMe" % cfg["bot_token"], timeout=8)
+        data = res.json()
+    except Exception:
+        return jsonify({"ok": False, "error": "telegram unreachable"}), 502
+    info = data.get("result") or {}
+    last_chat = None
+    try:
+        last_chat = Store.get("last_chat_id") if Store.configured() else None
+    except Exception:
+        last_chat = None
+    return jsonify({"ok": bool(data.get("ok")), "username": info.get("username"),
+                    "name": info.get("first_name"), "last_chat_id": last_chat})
+
+
 @app.route("/api/submit-order", methods=["POST"])
 def submit_order():
     if not Store.configured():
@@ -713,6 +736,11 @@ def telegram_webhook():
         )
     elif "message" in update:
         msg = update["message"]
+        try:
+            if Store.configured():
+                Store.set("last_chat_id", str((msg.get("chat") or {}).get("id")))
+        except Exception:
+            pass
         process_message_update(
             token, (msg.get("chat") or {}).get("id"), (msg.get("text") or "").strip(),
             msg.get("photo"), msg.get("message_id"),
