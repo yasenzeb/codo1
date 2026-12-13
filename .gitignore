@@ -1,5 +1,2 @@
-__pycache__/
-*.pyc
-local_store.json
-orders.json
-.vercel
+node_modules/
+.DS_Store

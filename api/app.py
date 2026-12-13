@@ -578,7 +578,8 @@ def submit_order():
     if not Store.configured():
         return jsonify({
             "ok": False,
-            "error": "Orders are temporarily unavailable: no order database is connected.",
+            "error": "استقبال الطلبات متوقف مؤقتاً: قاعدة بيانات الطلبات غير مربوطة. كلّمنا على واتساب وهنسجّل طلبك.",
+            "error_en": "Orders are temporarily unavailable: no order database is connected.",
         }), 503
     if not rate_limit("submit", client_ip(), 5, 60) or not rate_limit("submit-hour", client_ip(), 20, 3600):
         return jsonify({"ok": False, "error": "Too many submissions. Please try again later."}), 429

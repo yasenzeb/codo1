@@ -3,6 +3,7 @@
   "builds": [
     { "src": "api/app.py", "use": "@vercel/python" },
     { "src": "index.html", "use": "@vercel/static" },
+    { "src": "lockup.html", "use": "@vercel/static" },
     { "src": "order.html", "use": "@vercel/static" },
     { "src": "dashboard.html", "use": "@vercel/static" },
     { "src": "office.html", "use": "@vercel/static" },
