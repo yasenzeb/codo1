@@ -3,6 +3,21 @@ import os
 import json
 import requests
 
+AR_BUSINESS_TYPE = {
+    "Restaurant": "المطاعم",
+    "Fashion": "الأزياء",
+    "Clinic": "العيادات",
+    "Corporate": "الشركات",
+    "Startup": "الشركات الناشئة",
+    "Other": "الأنشطة الأخرى",
+}
+
+
+def ar_business_type(biz_type):
+    """Arabic label for a business type, so Arabic copy never shows the English value."""
+    return AR_BUSINESS_TYPE.get(biz_type, biz_type)
+
+
 def analyze_business(name, biz_type, phone, email, socials, answers, 
                      project_description='', budget_range='', 
                      target_audience='', competitors='',
@@ -268,11 +283,11 @@ def analyze_with_local_heuristics(name, biz_type, phone, email, socials, answers
         "roi": roi,
         "market_analysis": {
             "en": f"Market dynamics for {normalized_type} are highly digital. Consumers in Egypt rely heavily on online reviews, social proof, and mobile accessibility to interact with brands.",
-            "ar": f"تتميز ديناميكيات السوق لقطاع ({biz_type}) بالاعتماد الرقمي العالي. يعتمد المستهلكون في مصر بشكل كبير على المراجعات عبر الإنترنت، والقبول الاجتماعي، وسهولة الاستخدام عبر الهاتف للتفاعل مع العلامات التجارية."
+            "ar": f"تتميز ديناميكيات السوق لقطاع ({ar_business_type(biz_type)}) بالاعتماد الرقمي العالي. يعتمد المستهلكون في مصر بشكل كبير على المراجعات عبر الإنترنت، والقبول الاجتماعي، وسهولة الاستخدام عبر الهاتف للتفاعل مع العلامات التجارية."
         },
         "competitor_analysis": {
             "en": f"Competitors in the {normalized_type} sector are leveraging Facebook Ads and WhatsApp business automation. Differentiation requires a lightning-fast custom web app and a loyalty CRM.",
-            "ar": f"يعتمد المنافسون في قطاع ({biz_type}) على إعلانات فيسبوك وأتمتة واتساب للأعمال. يتطلب التميز بناء تطبيق ويب مخصص فائق السرعة مع نظام إدارة علاقات العملاء وبرامج الولاء."
+            "ar": f"يعتمد المنافسون في قطاع ({ar_business_type(biz_type)}) على إعلانات فيسبوك وأتمتة واتساب للأعمال. يتطلب التميز بناء تطبيق ويب مخصص فائق السرعة مع نظام إدارة علاقات العملاء وبرامج الولاء."
         },
         "swot": swot,
         "marketing_plan": marketing,
@@ -448,5 +463,5 @@ def get_local_seo_tips(biz_type):
 def get_local_ai_summary(name, biz_type, challenge):
     return {
         "en": f"AI Strategy Overview for '{name}': As a {biz_type} business, your primary bottleneck is resolved by shifting focus from standard landing pages to an automated high-conversion system. By solving the '{challenge}' challenge, we estimate a direct increase in conversion rate by up to 45% using structured user experience designs.",
-        "ar": f"نظرة عامة على استراتيجية الذكاء الاصطناعي لـ '{name}': كنشاط تجاري في مجال ({biz_type})، يتم حل العقبة الرئيسية لعملك عن طريق تحويل التركيز من صفحات الهبوط التقليدية إلى نظام أوتوماتيكي عالي التحويل. من خلال حل تحدي '{challenge}'، نقدر زيادة مباشرة في معدل التحويل تصل إلى 45% باستخدام تصاميم تجربة مستخدم منظمة."
+        "ar": f"نظرة عامة على استراتيجية الذكاء الاصطناعي لـ '{name}': كنشاط تجاري في مجال ({ar_business_type(biz_type)})، يتم حل العقبة الرئيسية لعملك عن طريق تحويل التركيز من صفحات الهبوط التقليدية إلى نظام أوتوماتيكي عالي التحويل. من خلال حل تحدي '{challenge}'، نقدر زيادة مباشرة في معدل التحويل تصل إلى 45% باستخدام تصاميم تجربة مستخدم منظمة."
     }

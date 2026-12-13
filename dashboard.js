@@ -262,7 +262,10 @@ function renderOrderInfo() {
   document.getElementById("infoName").textContent = orderData.business_name;
   
   // Type translation if available in options mapping
-  document.getElementById("infoType").textContent = orderData.business_type;
+  document.getElementById("infoType").textContent = ({
+    "Restaurant": "مطعم", "Fashion": "أزياء", "Clinic": "عيادة",
+    "Corporate": "شركة", "Startup": "ناشئة", "Other": "آخر"
+  })[orderData.business_type] || orderData.business_type;
   document.getElementById("infoPhone").textContent = orderData.phone;
   document.getElementById("infoEmail").textContent = orderData.email || "N/A";
   

@@ -3,7 +3,7 @@ import sys
 import os
 
 # Expose local launcher for api/app.py
-sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "api"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "api"))
 from app import app
 
 if __name__ == "__main__":
