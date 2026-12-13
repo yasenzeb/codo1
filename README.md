@@ -1,57 +1,47 @@
-# 📊 codo1 AI Business Analysis System
+# codo1
 
-نظام ذكي لتحليل الأنشطة التجارية بناءً على أسئلة مخصصة وعرض واجهة مستخدم (Dashboard) تفاعلية ومؤتمتة بالكامل، مع تكامل مع بوت تيليجرام لتغيير حالة الطلبات مباشرة.
+الموقع الرسمي لـ codo + نظام استقبال الطلبات ولوحة المتابعة وبوت تيليجرام.
 
-تمت تهيئة المشروع بالكامل ليعمل بشكل هجين (محلياً وفي نفس الوقت جاهز للرفع على **Vercel** كـ Serverless).
+## البنية
 
----
+- `index.html` — الموقع (تصدير ثابت من مشروع codo، مع نافذة الطلب المدمجة).
+- `order.html` / `order.css` / `order.js` — خطوات الطلب (تحليل النشاط).
+- `dashboard.html` / `dashboard.js` / `dashboard.css` — متابعة الطلب: رابط الطلب نفسه أو دخول المسؤول.
+- `api/app.py` — الـ API وبوت تيليجرام (Vercel serverless).
+- `_next/`, `brand/`, `projects/`, `audio/` — أصول الموقع.
 
-## 🚀 طريقة الرفع والتشغيل على Vercel
+## متغيرات البيئة المطلوبة
 
-يدعم المشروع قواعد بيانات **Vercel KV (Upstash Redis)** بشكل تلقائي بدون الحاجة لأي تعديل في الكود.
+| المتغير | الوظيفة |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | توكن البوت من BotFather |
+| `TELEGRAM_CHAT_ID` | شات المسؤول اللي بيوصله الطلبات |
+| `TELEGRAM_WEBHOOK_SECRET` | سر بيتحقق منه الويبهوك (Telegram secret token) |
+| `ADMIN_PASSWORD` | كلمة مرور لوحة الطلبات |
+| `KV_REST_API_URL` / `KV_REST_API_TOKEN` | Upstash Redis (Vercel KV) — التخزين |
+| `SUPABASE_URL` / `SUPABASE_KEY` | بديل للتخزين (جدول `codo_kv`) |
+| `GEMINI_API_KEY` | اختياري لتحليل أقوى (فيه تحليل محلي بديل) |
 
-### الخطوة 1: الرفع إلى GitHub
-قم برفع مجلد المشروع بالكامل إلى مستودع (Repository) خاص بك على GitHub.
+بدون مخزن بيانات (KV أو Supabase) الموقع بيرفض يستقبل طلبات بدل ما يكتب على `/tmp`.
 
-### الخطوة 2: إنشاء المشروع على Vercel
-1. اذهب إلى موقع [Vercel](https://vercel.com) وقم بتسجيل الدخول.
-2. اضغط على **Add New -> Project** ثم اختر مستودع المشروع من GitHub.
-3. في صفحة الإعدادات، **لا تقم بتغيير أي مسارات أو إعدادات افتراضية** (سيقوم Vercel بقراءة ملف `vercel.json` تلقائياً لتشغيل الباك إند كـ Serverless والفرونت إند كـ Static Assets).
+## التخزين
 
-### الخطوة 3: إضافة قاعدة البيانات (Vercel KV)
-1. بعد تهيئة المشروع على Vercel، اذهب إلى تبويب **Storage** في لوحة تحكم المشروع على Vercel.
-2. اختر **KV** (قاعدة بيانات Redis سريعة ومجانية تقدمها فيرسيل).
-3. اضغط على **Create New** ثم اختر ربطها بمشروعك الحالي (**Connect**).
-4. سيقوم Vercel تلقائياً بحقن متغيرات البيئة المطلوبة (`KV_REST_API_URL`, `KV_REST_API_TOKEN`) في مشروعك.
+`Store` في `api/app.py` بيشتغل بالترتيب: Upstash Redis REST (Vercel KV) ← Supabase ← ملف JSON محلي (للتطوير فقط).
+على Vercel من غير أي واحد منهم: `GET /api/health` بيقول `storage: "none"` والطلبات بترجع 503.
 
-### الخطوة 4: ربط بوت تيليجرام (Telegram Bot)
-قم بإضافة متغيرات البيئة التالية في إعدادات المشروع على Vercel (**Settings -> Environment Variables**):
-- `TELEGRAM_BOT_TOKEN`: توكن البوت الخاص بك من BotFather.
-- `TELEGRAM_CHAT_ID`: رقم الـ Chat ID الخاص بك أو بقناتك لاستقبال الطلبات.
+## الـ API
 
-اضغط على **Deploy** لإعادة بناء المشروع وتشغيله. بمجرد إرسال أول طلب، سيقوم النظام تلقائياً بربط الـ Webhook الخاص بتيليجرام ليعمل البوت والردود التفاعلية بشكل فوري!
+- `POST /api/submit-order` — عام، محدود المعدل، بيرجع `order_id` و`dashboard_url`.
+- `GET /api/order/<id>?t=<token>` — الطلب صاحبه بس (توكن الطلب) أو المسؤول.
+- `POST /api/order/<id>/update-status`, `DELETE /api/order/<id>` — مسؤول فقط.
+- `POST /api/admin/login` / `logout` / `GET /api/admin/session` / `GET /api/admin/orders`.
+- `POST /api/telegram-webhook` — بيتحقق من `X-Telegram-Bot-Api-Secret-Token`.
+- `POST /api/setup-webhook` — مسؤول فقط، بيعيد تسجيل الويبهوك بالسر.
+- `GET /api/health`, `GET /api/config`.
 
----
+## التشغيل محليًا
 
-## 💻 التشغيل المحلي للتجربة (Local Dev)
-
-عند تشغيل المشروع محلياً، يقوم النظام تلقائياً بالتحول لاستخدام ملف **`orders.json`** كقاعدة بيانات محلية، ويقوم بتشغيل خيط فرعي لمراقبة رسائل بوت تيليجرام (Polling).
-
-### المتطلبات
-تثبيت المكتبات البرمجية المطلوبة:
 ```bash
 pip install -r requirements.txt
+ADMIN_PASSWORD=... TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=... python api/app.py
 ```
-
-### الإعداد
-1. قم بفتح ملف `config.json` في المجلد الرئيسي واكتب توكن البوت والـ Chat ID الخاص بك.
-2. شغّل الخادم المحلي:
-   ```bash
-   python app.py
-   ```
-3. افتح المتصفح على: `http://127.0.0.1:8000`
-
----
-
-## 🛠️ محاكي تيليجرام المدمج (للاختبار السهل)
-إذا لم يكن لديك بوت تيليجرام جاهز، يمكنك اختبار حالة الطلبات (تأكيد، رفض، تعليق) مباشرة من داخل لوحة التحكم (الداش بورد) عن طريق **لوحة محاكاة تيليجرام** التي قمنا بتطويرها أسفل تفاصيل النشاط في القائمة الجانبية.

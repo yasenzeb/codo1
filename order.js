@@ -223,7 +223,8 @@ function renderQuestion(){
   backBtn.disabled = state.step === 0;
 }
 
-document.getElementById("startQuiz").addEventListener("click",()=>{
+const startBtn = document.getElementById("startQuiz");
+if (startBtn) startBtn.addEventListener("click",()=>{
   state.step = 0; 
   state.answers = {};
   show("view-quiz"); 
@@ -372,9 +373,11 @@ function runLoadingSteps(payload){
       submitPromise.then(data => {
         document.getElementById("formSubmitBtn").disabled = false;
         if (data.ok) {
+          const url = data.dashboard_url || `/dashboard.html?order=${encodeURIComponent(data.order_id)}`;
+          localStorage.setItem("codo_order_url", url);
           localStorage.setItem("current_order_id", data.order_id);
           setTimeout(() => {
-            window.location.href = `/dashboard.html?id=${data.order_id}`;
+            window.location.href = url;
           }, 300);
         } else {
           alert(data.error || "Submission failed. Please check backend connection.");
@@ -389,12 +392,12 @@ function runLoadingSteps(payload){
 
 // Check for existing order to show Track Order button
 function checkExistingOrder() {
-  const currentOrderId = localStorage.getItem("current_order_id");
+  const orderUrl = localStorage.getItem("codo_order_url");
   const trackBtn = document.getElementById("trackOrderBtn");
-  if (currentOrderId && trackBtn) {
+  if (orderUrl && trackBtn) {
     trackBtn.style.display = "inline-flex";
     trackBtn.addEventListener("click", () => {
-      window.location.href = `/dashboard.html?id=${currentOrderId}`;
+      window.location.href = orderUrl;
     });
   }
 }

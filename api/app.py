@@ -1,18 +1,26 @@
 # -*- coding: utf-8 -*-
-import os
-import sys
-import json
-import uuid
-import time
-import threading
-import requests
-import re
-import html
-import random
-from flask import Flask, request, jsonify, send_from_directory
-from flask_cors import CORS
+"""codo1 — orders API, Telegram bot and dashboard backend.
 
-# Add api directory to path to import ai_analyzer (fail-safe for local and Vercel)
+Storage: Upstash Redis REST (Vercel KV) when KV_REST_API_URL/KV_REST_API_TOKEN are set,
+Supabase when SUPABASE_URL/SUPABASE_KEY are set, local JSON file for local development only.
+On Vercel with no store configured the app refuses to take orders instead of writing to /tmp.
+"""
+import base64
+import hashlib
+import hmac
+import html
+import json
+import os
+import random
+import re
+import secrets
+import sys
+import threading
+import time
+
+import requests
+from flask import Flask, jsonify, make_response, request, send_from_directory
+
 try:
     from api.ai_analyzer import analyze_business
 except ImportError:
@@ -22,485 +30,734 @@ except ImportError:
         sys.path.append(os.path.dirname(os.path.abspath(__file__)))
         from ai_analyzer import analyze_business
 
-app = Flask(__name__)
-CORS(app)
+APP_VERSION = "2026-12-13-security"
 
-# Paths
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(BASE_DIR)
+ON_VERCEL = bool(os.environ.get("VERCEL"))
+LOCAL_STORE_FILE = os.path.join("/tmp" if ON_VERCEL else ROOT_DIR, "local_store.json")
 
-# Resolve writable paths for DB
-if os.environ.get("VERCEL"):
-    ORDERS_FILE = os.path.join("/tmp", "orders.json")
-    CONFIG_FILE = os.path.join("/tmp", "config.json")
-else:
-    ORDERS_FILE = os.path.join(ROOT_DIR, "orders.json")
-    CONFIG_FILE = os.path.join(ROOT_DIR, "config.json")
+SESSION_COOKIE = "codo_admin"
+SESSION_TTL = 12 * 3600
 
-# Default Config
-DEFAULT_CONFIG = {
-    "bot_token": "YOUR_TELEGRAM_BOT_TOKEN",
-    "chat_id": "YOUR_TELEGRAM_CHAT_ID"
-}
 
+# --------------------------------------------------------------------------- config
 def load_config():
-    # 1. Environment variables first (Best practice for Vercel)
-    env_token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    env_chat = os.environ.get("TELEGRAM_CHAT_ID")
-    if env_token and env_chat:
-        return {"bot_token": env_token, "chat_id": env_chat}
+    return {
+        "bot_token": (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip(),
+        "chat_id": (os.environ.get("TELEGRAM_CHAT_ID") or "").strip(),
+        "webhook_secret": (os.environ.get("TELEGRAM_WEBHOOK_SECRET") or "").strip(),
+        "admin_password": os.environ.get("ADMIN_PASSWORD") or "",
+        "session_secret": os.environ.get("SESSION_SECRET") or "",
+    }
 
-    # 2. Check read-only config.json in root
-    root_config = os.path.join(ROOT_DIR, "config.json")
-    if os.path.exists(root_config):
-        try:
-            with open(root_config, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
 
-    # 3. Check config.json in /tmp or local fallback path
-    if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
+class StoreNotConfigured(RuntimeError):
+    pass
 
-    # Write fallback config if not exist and writable
-    if not os.environ.get("VERCEL"):
-        try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(DEFAULT_CONFIG, f, indent=4, ensure_ascii=False)
-        except Exception:
-            pass
-            
-    return DEFAULT_CONFIG
 
-# Database Helper supporting Local JSON and Vercel KV (Upstash Redis REST)
-class DB:
-    @staticmethod
-    def _supabase_headers():
-        supa_key = os.environ.get("SUPABASE_KEY")
-        if not supa_key: return None
-        return {
-            "apikey": supa_key,
-            "Authorization": f"Bearer {supa_key}",
-            "Content-Type": "application/json"
-        }
+# --------------------------------------------------------------------------- store
+class Store:
+    """Key/value store: KV (Upstash Redis REST) -> Supabase -> local JSON (dev only)."""
 
     @staticmethod
-    def _supabase_url():
-        return os.environ.get("SUPABASE_URL")
-
-    @staticmethod
-    def _supabase_get(key):
-        url = DB._supabase_url()
-        headers = DB._supabase_headers()
-        if not url or not headers: return None
-        try:
-            res = requests.get(f"{url}/rest/v1/codo_kv?key=eq.{key}&select=value", headers=headers, timeout=8)
-            if res.status_code == 200:
-                data = res.json()
-                if data and len(data) > 0:
-                    return data[0].get("value")
-        except Exception as e:
-            print(f"Supabase GET Error ({key}): {e}")
+    def _kv():
+        url = os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL")
+        token = os.environ.get("KV_REST_API_TOKEN") or os.environ.get("UPSTASH_REDIS_REST_TOKEN")
+        if url and token:
+            return url.rstrip("/"), token
         return None
 
     @staticmethod
-    def _supabase_set(key, value):
-        url = DB._supabase_url()
-        headers = DB._supabase_headers()
-        if not url or not headers: return False
-        try:
-            headers["Prefer"] = "resolution=merge-duplicates"
-            payload = {"key": key, "value": value}
-            res = requests.post(f"{url}/rest/v1/codo_kv", json=payload, headers=headers, timeout=8)
-            return res.status_code in [200, 201, 204]
-        except Exception as e:
-            print(f"Supabase SET Error ({key}): {e}")
-            return False
+    def _supabase():
+        url = os.environ.get("SUPABASE_URL")
+        key = os.environ.get("SUPABASE_KEY")
+        if url and key:
+            return url.rstrip("/"), key
+        return None
 
     @staticmethod
-    def _supabase_delete(key):
-        url = DB._supabase_url()
-        headers = DB._supabase_headers()
-        if not url or not headers: return False
+    def backend():
+        if Store._kv():
+            return "kv"
+        if Store._supabase():
+            return "supabase"
+        if ON_VERCEL:
+            return "none"
+        return "local"
+
+    @staticmethod
+    def configured():
+        return Store.backend() != "none"
+
+    # -- redis rest -------------------------------------------------------
+    @staticmethod
+    def _kv_cmd(*args):
+        kv = Store._kv()
+        if not kv:
+            raise StoreNotConfigured("kv")
+        url, token = kv
+        res = requests.post(
+            url,
+            headers={"Authorization": "Bearer %s" % token, "Content-Type": "application/json"},
+            json=[str(a) for a in args],
+            timeout=8,
+        )
+        if res.status_code >= 400:
+            raise RuntimeError("kv http %s" % res.status_code)
+        return res.json().get("result")
+
+    # -- supabase ---------------------------------------------------------
+    @staticmethod
+    def _supabase_request(method, path, payload=None, prefer=None):
+        sb = Store._supabase()
+        if not sb:
+            raise StoreNotConfigured("supabase")
+        url, key = sb
+        headers = {
+            "apikey": key,
+            "Authorization": "Bearer %s" % key,
+            "Content-Type": "application/json",
+        }
+        if prefer:
+            headers["Prefer"] = prefer
+        res = requests.request(method, "%s/rest/v1/codo_kv%s" % (url, path), json=payload, headers=headers, timeout=8)
+        if res.status_code >= 400:
+            raise RuntimeError("supabase http %s" % res.status_code)
+        return res
+
+    # -- local (dev) ------------------------------------------------------
+    @staticmethod
+    def _local_read():
         try:
-            res = requests.delete(f"{url}/rest/v1/codo_kv?key=eq.{key}", headers=headers, timeout=8)
-            return res.status_code in [200, 201, 204]
-        except Exception as e:
-            print(f"Supabase DELETE Error ({key}): {e}")
-            return False
+            with open(LOCAL_STORE_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _local_write(data):
+        with open(LOCAL_STORE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+
+    # -- public api -------------------------------------------------------
+    @staticmethod
+    def get(key):
+        backend = Store.backend()
+        if backend == "kv":
+            raw = Store._kv_cmd("GET", key)
+        elif backend == "supabase":
+            res = Store._supabase_request("GET", "?key=eq.%s&select=value" % key)
+            rows = res.json() or []
+            raw = rows[0]["value"] if rows else None
+            if isinstance(raw, str):
+                try:
+                    return json.loads(raw)
+                except Exception:
+                    return raw
+            return raw
+        elif backend == "local":
+            raw = Store._local_read().get(key)
+        else:
+            raise StoreNotConfigured("none")
+        if raw is None:
+            return None
+        try:
+            return json.loads(raw)
+        except Exception:
+            return raw
+
+    @staticmethod
+    def set(key, value, ttl=None):
+        backend = Store.backend()
+        raw = json.dumps(value, ensure_ascii=False)
+        if backend == "kv":
+            Store._kv_cmd("SET", key, raw)
+            if ttl:
+                Store._kv_cmd("EXPIRE", key, int(ttl))
+        elif backend == "supabase":
+            Store._supabase_request("POST", "", {"key": key, "value": raw}, prefer="resolution=merge-duplicates")
+        elif backend == "local":
+            data = Store._local_read()
+            data[key] = raw
+            Store._local_write(data)
+        else:
+            raise StoreNotConfigured("none")
+        return True
+
+    @staticmethod
+    def delete(key):
+        backend = Store.backend()
+        if backend == "kv":
+            Store._kv_cmd("DEL", key)
+        elif backend == "supabase":
+            Store._supabase_request("DELETE", "?key=eq.%s" % key)
+        elif backend == "local":
+            data = Store._local_read()
+            if key in data:
+                del data[key]
+                Store._local_write(data)
+        else:
+            raise StoreNotConfigured("none")
+
+    @staticmethod
+    def incr(key):
+        backend = Store.backend()
+        if backend == "kv":
+            return int(Store._kv_cmd("INCR", key) or 0)
+        current = Store.get(key) or 0
+        try:
+            current = int(current)
+        except Exception:
+            current = 0
+        current += 1
+        Store.set(key, current)
+        return current
+
+    @staticmethod
+    def expire(key, seconds):
+        if Store.backend() == "kv":
+            Store._kv_cmd("EXPIRE", key, int(seconds))
+
+
+def slugify(text):
+    """ASCII slug for order ids and lookups. Arabic names fall back to a short hash."""
+    raw = (text or "").lower().strip()
+    text = re.sub(r"\s+", "-", raw)
+    text = re.sub(r"[^a-z0-9\-]", "", text).strip("-")
+    text = re.sub(r"-{2,}", "-", text)
+    if not text:
+        text = "shop-" + hashlib.md5(raw.encode("utf-8")).hexdigest()[:6]
+    return text[:24]
+
+
+class DB:
+    """Orders and bot state on top of Store. Same method names the bot code already uses."""
+
+    @staticmethod
+    def order_ids():
+        ids = Store.get("order_ids") or []
+        return ids if isinstance(ids, list) else []
 
     @staticmethod
     def get_order(order_id):
-        if DB._supabase_url():
-            return DB._supabase_get(f"order:{order_id}")
-        else:
-            orders = DB._load_local_orders()
-            return orders.get(order_id)
+        return Store.get("order:%s" % order_id)
+
+    @staticmethod
+    def save_order(order_id, order_data):
+        Store.set("order:%s" % order_id, order_data)
+        brand_slug = slugify(order_data.get("business_name", ""))
+        if brand_slug:
+            Store.set("order_by_brand:%s" % brand_slug, order_id)
+        ids = DB.order_ids()
+        if order_id not in ids:
+            ids.append(order_id)
+            Store.set("order_ids", ids)
 
     @staticmethod
     def delete_order(order_id):
         order = DB.get_order(order_id)
-        brand_slug = ""
+        Store.delete("order:%s" % order_id)
         if order:
-            brand_slug = DB._slugify(order.get("business_name", ""))
-
-        if DB._supabase_url():
-            DB._supabase_delete(f"order:{order_id}")
+            brand_slug = slugify(order.get("business_name", ""))
             if brand_slug:
-                DB._supabase_delete(f"order_by_brand:{brand_slug}")
-            
-            ids = DB._supabase_get("order_ids") or []
-            if order_id in ids:
-                ids.remove(order_id)
-                DB._supabase_set("order_ids", ids)
-        else:
-            orders = DB._load_local_orders()
-            if order_id in orders:
-                del orders[order_id]
-                DB._save_local_orders(orders)
+                Store.delete("order_by_brand:%s" % brand_slug)
+        ids = DB.order_ids()
+        if order_id in ids:
+            ids.remove(order_id)
+            Store.set("order_ids", ids)
 
     @staticmethod
     def get_order_by_brand(brand_name):
-        slug = DB._slugify(brand_name)
-        if DB._supabase_url():
-            order_id = DB._supabase_get(f"order_by_brand:{slug}")
-            if order_id:
-                return DB.get_order(order_id)
-            return None
-        else:
-            orders = DB._load_local_orders()
-            for o_id, order in orders.items():
-                if DB._slugify(order.get("business_name", "")) == slug:
-                    return order
-            return None
+        order_id = Store.get("order_by_brand:%s" % slugify(brand_name))
+        return DB.get_order(order_id) if order_id else None
 
     @staticmethod
-    def save_order(order_id, order_data):
-        brand_slug = DB._slugify(order_data.get("business_name", ""))
-        if DB._supabase_url():
-            DB._supabase_set(f"order:{order_id}", order_data)
-            DB._supabase_set(f"order_by_brand:{brand_slug}", order_id)
-            
-            ids = DB._supabase_get("order_ids") or []
-            if order_id not in ids:
-                ids.append(order_id)
-                DB._supabase_set("order_ids", ids)
-        else:
-            orders = DB._load_local_orders()
-            orders[order_id] = order_data
-            DB._save_local_orders(orders)
-
-    @staticmethod
-    def get_next_counter():
-        if DB._supabase_url():
-            counter = DB._supabase_get("order_counter") or 100
-            if type(counter) == str and counter.isdigit():
-                counter = int(counter)
-            counter += 1
-            DB._supabase_set("order_counter", counter)
-            return counter
-        else:
-            orders = DB._load_local_orders()
-            return len(orders) + 1
+    def next_counter():
+        return Store.incr("order_counter")
 
     @staticmethod
     def save_pending_action(chat_id, action_data):
-        if DB._supabase_url():
-            DB._supabase_set(f"pending_action:{chat_id}", action_data)
-        else:
-            if not hasattr(DB, "_local_actions"): DB._local_actions = {}
-            DB._local_actions[str(chat_id)] = action_data
+        Store.set("pending:%s" % chat_id, action_data, ttl=6 * 3600)
 
     @staticmethod
     def get_pending_action(chat_id):
-        if DB._supabase_url():
-            return DB._supabase_get(f"pending_action:{chat_id}")
-        else:
-            if hasattr(DB, "_local_actions"):
-                return DB._local_actions.get(str(chat_id))
-            return None
+        return Store.get("pending:%s" % chat_id)
 
     @staticmethod
     def delete_pending_action(chat_id):
-        if DB._supabase_url():
-            DB._supabase_delete(f"pending_action:{chat_id}")
-        else:
-            if hasattr(DB, "_local_actions") and str(chat_id) in DB._local_actions:
-                del DB._local_actions[str(chat_id)]
+        Store.delete("pending:%s" % chat_id)
 
-
+    # kept for older call sites
     @staticmethod
     def _load_local_orders():
-        if not os.path.exists(ORDERS_FILE):
-            return {}
+        return {}
+
+    @staticmethod
+    def _supabase_url():
+        return None
+
+
+# --------------------------------------------------------------------------- auth
+def _session_key():
+    cfg = load_config()
+    key = cfg["session_secret"] or cfg["admin_password"]
+    return key.encode("utf-8") if key else b""
+
+
+def _sign(payload):
+    key = _session_key()
+    if not key:
+        return ""
+    return hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def make_session():
+    exp = str(int(time.time()) + SESSION_TTL)
+    return "%s.%s" % (exp, _sign(exp))
+
+
+def session_valid(token):
+    if not token or "." not in token:
+        return False
+    exp, sig = token.rsplit(".", 1)
+    if not exp.isdigit() or int(exp) < time.time():
+        return False
+    expected = _sign(exp)
+    return bool(expected) and hmac.compare_digest(sig, expected)
+
+
+def auth_configured():
+    return bool(load_config()["admin_password"])
+
+
+def is_admin():
+    return session_valid(request.cookies.get(SESSION_COOKIE, ""))
+
+
+def require_admin():
+    if not auth_configured():
+        return jsonify({"ok": False, "error": "Dashboard login is not configured (ADMIN_PASSWORD)."}), 503
+    if not is_admin():
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    return None
+
+
+_login_hits = {}
+_login_lock = threading.Lock()
+
+
+def login_allowed(ip):
+    now = time.time()
+    with _login_lock:
+        hits = [t for t in _login_hits.get(ip, []) if now - t < 600]
+        _login_hits[ip] = hits
+        return len(hits) < 8
+
+
+def note_login_failure(ip):
+    with _login_lock:
+        _login_hits.setdefault(ip, []).append(time.time())
+
+
+# --------------------------------------------------------------------------- rate limit
+_local_hits = {}
+_local_lock = threading.Lock()
+
+
+def client_ip():
+    fwd = request.headers.get("X-Forwarded-For", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.remote_addr or "unknown"
+
+
+def rate_limit(bucket, key, limit, window):
+    """True when the caller is still under the limit."""
+    if Store.configured():
         try:
-            with open(ORDERS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+            slot = "%s:%s:%d" % (bucket, key, int(time.time()) // window)
+            count = Store.incr("rl:%s" % slot)
+            if count == 1:
+                Store.expire("rl:%s" % slot, window * 2)
+            return count <= limit
         except Exception:
-            return {}
+            pass
+    now = time.time()
+    slot = "%s:%s" % (bucket, key)
+    with _local_lock:
+        hits = [t for t in _local_hits.get(slot, []) if now - t < window]
+        _local_hits[slot] = hits
+        if len(hits) >= limit:
+            return False
+        hits.append(now)
+        return True
 
-    @staticmethod
-    def _save_local_orders(orders):
-        try:
-            with open(ORDERS_FILE, "w", encoding="utf-8") as f:
-                json.dump(orders, f, indent=4, ensure_ascii=False)
-        except Exception as e:
-            print(f"Error saving local orders: {e}")
 
-    @staticmethod
-    def _slugify(text):
-        # Slugify function supporting Arabic and English chars
-        text = text.lower().strip()
-        text = re.sub(r"\s+", "-", text)
-        text = re.sub(r"[^\w\-]", "", text)
-        return text[:20]
+# --------------------------------------------------------------------------- validation
+def clean(value, max_len):
+    if value is None:
+        return ""
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(value)).strip()
+    return text[:max_len]
 
-# Static Routes (Only for local dev)
-@app.route("/")
-def serve_root():
-    return send_from_directory(ROOT_DIR, "index.html")
 
-ALLOWED_EXTENSIONS = {'.html', '.css', '.js', '.png', '.jpg', '.jpeg', '.gif', '.ico', '.svg', '.json'}
+EGYPT_PHONE = re.compile(r"^(\+?2?01[0125]\d{8})$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")
 
-@app.route("/<path:path>")
-def serve_static(path):
-    safe_path = os.path.normpath(path)
-    if safe_path.startswith("..") or safe_path.startswith("/"):
-        return jsonify({"ok": False, "error": "Access denied"}), 403
-        
-    ext = os.path.splitext(safe_path)[1].lower()
-    if ext not in ALLOWED_EXTENSIONS:
-        return jsonify({"ok": False, "error": "File type not allowed"}), 403
-        
-    return send_from_directory(ROOT_DIR, safe_path)
 
-@app.route("/api/config", methods=["GET"])
-def get_config_api():
-    config = load_config()
-    masked_token = config.get("bot_token", "")
-    if masked_token and masked_token != "YOUR_TELEGRAM_BOT_TOKEN":
-        if len(masked_token) > 10:
-            masked_token = masked_token[:6] + "..." + masked_token[-4:]
-    kv_ok = bool(os.environ.get("KV_REST_API_URL") or os.environ.get("KV_URL"))
-    return jsonify({
-        "bot_token_configured": config.get("bot_token") != "YOUR_TELEGRAM_BOT_TOKEN",
-        "chat_id_configured": config.get("chat_id") != "YOUR_TELEGRAM_CHAT_ID",
-        "bot_token_masked": masked_token,
-        "chat_id": config.get("chat_id"),
-        "database_type": "Vercel KV (Upstash)" if kv_ok else "Local JSON File",
-        "kv_connected": kv_ok
-    })
+def parse_order_payload(data):
+    """Validate the public order form. Returns (payload, error)."""
+    if not isinstance(data, dict):
+        return None, "Invalid request body"
 
-@app.route("/api/config", methods=["POST"])
-def update_config_api():
-    if os.environ.get("VERCEL"):
-        return jsonify({"ok": False, "error": "Configuration updates are locked on Vercel. Use Environment Variables."}), 400
-        
-    data = request.json or {}
-    config = load_config()
-    if "bot_token" in data:
-        config["bot_token"] = data["bot_token"]
-    if "chat_id" in data:
-        config["chat_id"] = data["chat_id"]
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=4, ensure_ascii=False)
-    return jsonify({"ok": True, "message": "Configuration updated successfully"})
+    business_name = clean(data.get("business_name"), 120)
+    if len(business_name) < 2:
+        return None, "Business name is required"
+    phone = clean(data.get("phone"), 20).replace(" ", "")
+    if not EGYPT_PHONE.match(phone):
+        return None, "Invalid Egyptian phone number. Please enter a valid number (e.g. 010xxxxxxxx)"
+    email = clean(data.get("email"), 120)
+    if email and not EMAIL_RE.match(email):
+        return None, "Invalid email address"
 
-@app.route("/api/setup-webhook", methods=["GET", "POST"])
-def setup_webhook_api():
-    """Call this endpoint after deploying a new bot token to register the Telegram webhook."""
-    host = request.headers.get("Host", "")
-    scheme = request.headers.get("X-Forwarded-Proto", "https")
-    webhook_url = f"{scheme}://{host}/api/telegram-webhook"
-    config = load_config()
-    token = config.get("bot_token", "")
-    
-    if not token or token == "YOUR_TELEGRAM_BOT_TOKEN":
-        return jsonify({"ok": False, "error": "Bot token not configured. Set TELEGRAM_BOT_TOKEN env variable."}), 400
-    
-    try:
-        tg_url = f"https://api.telegram.org/bot{token}/setWebhook"
-        res = requests.post(
-            tg_url,
-            json={"url": webhook_url, "allowed_updates": ["message", "callback_query"]},
-            timeout=10
-        )
-        res_data = res.json()
-        return jsonify({
-            "ok": res_data.get("ok"),
-            "description": res_data.get("description", ""),
-            "webhook_url": webhook_url,
-            "telegram_response": res_data
+    socials_in = data.get("socials") if isinstance(data.get("socials"), dict) else {}
+    socials = {
+        key: clean(socials_in.get(key), 200)
+        for key in ("instagram", "tiktok", "facebook")
+        if clean(socials_in.get(key), 200)
+    }
+
+    answers_in = data.get("answers") if isinstance(data.get("answers"), list) else []
+    answers = []
+    for item in answers_in[:12]:
+        if not isinstance(item, dict):
+            continue
+        answers.append({
+            "question": clean(item.get("question"), 200),
+            "answer": clean(item.get("answer"), 500),
         })
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
 
-@app.route("/api/submit-order", methods=["POST"])
-def submit_order():
-    data = request.json or {}
-    business_name = data.get("business_name", "").strip()
-    business_type = data.get("business_type", "").strip()
-    phone = data.get("phone", "").strip()
-    email = data.get("email", "").strip()
-    socials = data.get("socials", {})
-    answers = data.get("answers", [])
-    
-    # Custom additional details
-    project_description = data.get("project_description", "").strip()
-    budget_range = data.get("budget_range", "").strip()
-    target_audience = data.get("target_audience", "").strip()
-    competitors = data.get("competitors", "").strip()
-    preferred_colors = data.get("preferred_colors", "").strip()
-    has_existing_website = data.get("has_existing_website", False)
-    existing_website_url = data.get("existing_website_url", "").strip()
-
-    if not business_name or not phone:
-        return jsonify({"ok": False, "error": "Business Name and Phone Number are required"}), 400
-
-    # Egyptian Phone validation
-    cleaned_phone = re.sub(r"\s+", "", phone)
-    is_egyptian = False
-    match = re.match(r"^(\+?2?01[0125]\d{8})$|^(\+?2?1[0125]\d{8})$", cleaned_phone)
-    if match:
-        is_egyptian = True
-        
-    if not is_egyptian:
-        return jsonify({"ok": False, "error": "Invalid Egyptian phone number. Please enter a valid number (e.g. 010xxxxxxxx)"}), 400
-
-    # 1. Build logical Order ID
-    counter = DB.get_next_counter()
-    padded_counter = f"{counter:04d}"
-    last4_phone = phone[-4:]
-    rand_digits = f"{random.randint(1000, 9999)}"
-    brand_slug = DB._slugify(business_name)
-    order_id = f"{padded_counter}-{last4_phone}-{rand_digits}-{brand_slug}"
-
-    # Run AI Analysis
-    analysis = analyze_business(
-        business_name, business_type, phone, email, socials, answers,
-        project_description=project_description,
-        budget_range=budget_range,
-        target_audience=target_audience,
-        competitors=competitors,
-        preferred_colors=preferred_colors,
-        has_existing_website=has_existing_website,
-        existing_website_url=existing_website_url
-    )
-    
-    order = {
-        "id": order_id,
+    payload = {
         "business_name": business_name,
-        "business_type": business_type,
+        "business_type": clean(data.get("business_type"), 80),
         "phone": phone,
         "email": email,
         "socials": socials,
         "answers": answers,
-        "status": "pending",  # pending, approved, rejected, suspended
-        "payment_status": "unpaid", # unpaid, paid
+        "project_description": clean(data.get("project_description"), 2000),
+        "budget_range": clean(data.get("budget_range"), 80),
+        "target_audience": clean(data.get("target_audience"), 200),
+        "competitors": clean(data.get("competitors"), 500),
+        "preferred_colors": clean(data.get("preferred_colors"), 120),
+        "has_existing_website": bool(data.get("has_existing_website")),
+        "existing_website_url": clean(data.get("existing_website_url"), 300),
+    }
+    return payload, None
+
+
+# --------------------------------------------------------------------------- static (local dev)
+ALLOWED_EXTENSIONS = {".html", ".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".webp", ".woff2", ".ttf"}
+
+
+@app.route("/")
+def serve_root():
+    return send_from_directory(ROOT_DIR, "index.html")
+
+
+@app.route("/<path:path>")
+def serve_static(path):
+    safe_path = os.path.normpath(path)
+    if safe_path.startswith("..") or safe_path.startswith("/") or safe_path.startswith("api"):
+        return jsonify({"ok": False, "error": "Access denied"}), 403
+    ext = os.path.splitext(safe_path)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        return jsonify({"ok": False, "error": "File type not allowed"}), 403
+    return send_from_directory(ROOT_DIR, safe_path)
+
+
+# --------------------------------------------------------------------------- public api
+@app.route("/api/health", methods=["GET"])
+def health():
+    cfg = load_config()
+    return jsonify({
+        "ok": True,
+        "version": APP_VERSION,
+        "storage": Store.backend(),
+        "storage_ready": Store.configured(),
+        "telegram": bool(cfg["bot_token"] and cfg["chat_id"]),
+        "webhook_secret": bool(cfg["webhook_secret"]),
+        "dashboard_auth": auth_configured(),
+    })
+
+
+@app.route("/api/config", methods=["GET"])
+def get_config_api():
+    cfg = load_config()
+    return jsonify({
+        "bot_configured": bool(cfg["bot_token"] and cfg["chat_id"]),
+        "storage": Store.backend(),
+        "storage_ready": Store.configured(),
+        "orders_open": Store.configured(),
+    })
+
+
+@app.route("/api/admin/session", methods=["GET"])
+def admin_session():
+    return jsonify({"ok": True, "authenticated": is_admin(), "configured": auth_configured()})
+
+
+@app.route("/api/admin/login", methods=["POST"])
+def admin_login():
+    if not auth_configured():
+        return jsonify({"ok": False, "error": "Dashboard login is not configured (ADMIN_PASSWORD)."}), 503
+    ip = client_ip()
+    if not login_allowed(ip):
+        return jsonify({"ok": False, "error": "Too many attempts. Try again later."}), 429
+    data = request.get_json(silent=True) or {}
+    password = str(data.get("password") or "")
+    if not hmac.compare_digest(password.encode("utf-8"), load_config()["admin_password"].encode("utf-8")):
+        note_login_failure(ip)
+        return jsonify({"ok": False, "error": "Wrong password"}), 401
+    resp = make_response(jsonify({"ok": True}))
+    resp.set_cookie(SESSION_COOKIE, make_session(), max_age=SESSION_TTL, httponly=True, secure=True, samesite="Lax", path="/")
+    return resp
+
+
+@app.route("/api/admin/logout", methods=["POST"])
+def admin_logout():
+    resp = make_response(jsonify({"ok": True}))
+    resp.delete_cookie(SESSION_COOKIE, path="/")
+    return resp
+
+
+@app.route("/api/admin/orders", methods=["GET"])
+def admin_orders():
+    blocked = require_admin()
+    if blocked:
+        return blocked
+    try:
+        ids = DB.order_ids()
+    except StoreNotConfigured:
+        return jsonify({"ok": False, "error": "Storage is not configured"}), 503
+    rows = []
+    for order_id in reversed(ids[-100:]):
+        order = DB.get_order(order_id) or {}
+        rows.append({
+            "id": order_id,
+            "business_name": order.get("business_name", ""),
+            "phone": order.get("phone", ""),
+            "status": order.get("status", ""),
+            "payment_status": order.get("payment_status", ""),
+            "created_at": order.get("created_at", ""),
+        })
+    return jsonify({"ok": True, "orders": rows})
+
+
+@app.route("/api/setup-webhook", methods=["POST"])
+def setup_webhook_api():
+    blocked = require_admin()
+    if blocked:
+        return blocked
+    cfg = load_config()
+    if not cfg["bot_token"]:
+        return jsonify({"ok": False, "error": "TELEGRAM_BOT_TOKEN is not set"}), 400
+    if not cfg["webhook_secret"]:
+        return jsonify({"ok": False, "error": "TELEGRAM_WEBHOOK_SECRET is not set"}), 400
+    host = request.headers.get("Host", "")
+    scheme = request.headers.get("X-Forwarded-Proto", "https")
+    return jsonify(set_telegram_webhook("%s://%s/api/telegram-webhook" % (scheme, host)))
+
+
+@app.route("/api/submit-order", methods=["POST"])
+def submit_order():
+    if not Store.configured():
+        return jsonify({
+            "ok": False,
+            "error": "Orders are temporarily unavailable: no order database is connected.",
+        }), 503
+    if not rate_limit("submit", client_ip(), 5, 60) or not rate_limit("submit-hour", client_ip(), 20, 3600):
+        return jsonify({"ok": False, "error": "Too many submissions. Please try again later."}), 429
+
+    data = request.get_json(silent=True)
+    payload, error = parse_order_payload(data)
+    if error:
+        return jsonify({"ok": False, "error": error}), 400
+
+    counter = DB.next_counter()
+    last4_phone = payload["phone"][-4:]
+    order_id = "%04d-%s-%s-%s" % (counter, last4_phone, random.randint(1000, 9999), slugify(payload["business_name"]))
+    access_token = secrets.token_urlsafe(24)
+
+    analysis = analyze_business(
+        payload["business_name"], payload["business_type"], payload["phone"], payload["email"],
+        payload["socials"], payload["answers"],
+        project_description=payload["project_description"],
+        budget_range=payload["budget_range"],
+        target_audience=payload["target_audience"],
+        competitors=payload["competitors"],
+        preferred_colors=payload["preferred_colors"],
+        has_existing_website=payload["has_existing_website"],
+        existing_website_url=payload["existing_website_url"],
+    )
+
+    order = dict(payload)
+    order.update({
+        "id": order_id,
+        "access_token": access_token,
+        "status": "pending",
+        "payment_status": "unpaid",
         "cost": "لم تحدد بعد",
         "developer": "لم يحدد بعد",
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "analysis": analysis,
-        # Additional Form Fields
-        "project_description": project_description,
-        "budget_range": budget_range,
-        "target_audience": target_audience,
-        "competitors": competitors,
-        "preferred_colors": preferred_colors,
-        "has_existing_website": has_existing_website,
-        "existing_website_url": existing_website_url,
-        "user_chat_id": None
-    }
+        "user_chat_id": None,
+    })
 
-    # Save permanently to database
     DB.save_order(order_id, order)
 
-    # Set webhook dynamically on Vercel
     host = request.headers.get("Host")
     if host and "127.0.0.1" not in host and "localhost" not in host:
         scheme = request.headers.get("X-Forwarded-Proto", "https")
-        webhook_url = f"{scheme}://{host}/api/telegram-webhook"
-        set_telegram_webhook(webhook_url)
+        set_telegram_webhook("%s://%s/api/telegram-webhook" % (scheme, host))
 
-    # Send Telegram notification
     send_telegram_notification(order)
 
-    return jsonify({"ok": True, "order_id": order_id})
+    return jsonify({
+        "ok": True,
+        "order_id": order_id,
+        "dashboard_url": "/dashboard.html?order=%s&t=%s" % (order_id, access_token),
+    })
+
+
+def order_for_reader(order_id):
+    """Admin cookie, or the per-order access token from the link the customer was given."""
+    if is_admin():
+        return DB.get_order(order_id)
+    token = request.args.get("t", "")
+    order = DB.get_order(order_id)
+    if not order:
+        return None
+    if token and hmac.compare_digest(token, str(order.get("access_token", ""))):
+        return order
+    return None
+
 
 @app.route("/api/order/<order_id>", methods=["GET"])
 def get_order(order_id):
-    order = DB.get_order(order_id)
+    if not re.match(r"^[A-Za-z0-9_\-]{4,80}$", order_id or ""):
+        return jsonify({"ok": False, "error": "Order not found"}), 404
+    order = order_for_reader(order_id)
     if not order:
         return jsonify({"ok": False, "error": "Order not found"}), 404
+    if not is_admin():
+        order = {k: v for k, v in order.items() if k != "access_token"}
     return jsonify({"ok": True, "order": order})
+
 
 @app.route("/api/order/<order_id>/update-status", methods=["POST"])
 def update_order_status_api(order_id):
-    data = request.json or {}
-    status = data.get("status", "").lower()
+    blocked = require_admin()
+    if blocked:
+        return blocked
+    data = request.get_json(silent=True) or {}
+    status = str(data.get("status", "")).lower()
     if status not in ["pending", "approved", "rejected", "suspended"]:
         return jsonify({"ok": False, "error": "Invalid status"}), 400
-
     order = DB.get_order(order_id)
     if not order:
         return jsonify({"ok": False, "error": "Order not found"}), 404
-
     order["status"] = status
     DB.save_order(order_id, order)
-    return jsonify({"ok": True, "message": f"Status updated to {status}"})
+    return jsonify({"ok": True, "message": "Status updated"})
+
 
 @app.route("/api/order/<order_id>", methods=["DELETE"])
 def delete_order_api(order_id):
-    order = DB.get_order(order_id)
-    if not order:
+    blocked = require_admin()
+    if blocked:
+        return blocked
+    if not DB.get_order(order_id):
         return jsonify({"ok": False, "error": "Order not found"}), 404
     DB.delete_order(order_id)
-    return jsonify({"ok": True, "message": "Order deleted permanently"})
+    return jsonify({"ok": True, "message": "Order deleted"})
 
-# Telegram Webhook Endpoint
+
+# --------------------------------------------------------------------------- telegram webhook
 @app.route("/api/telegram-webhook", methods=["POST"])
 def telegram_webhook():
-    update = request.json or {}
-    config = load_config()
-    token = config.get("bot_token")
-    
+    cfg = load_config()
+    expected = cfg["webhook_secret"]
+    if not expected:
+        return jsonify({"ok": False, "error": "Webhook is not configured"}), 503
+    provided = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not hmac.compare_digest(provided, expected):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    update = request.get_json(silent=True) or {}
+    token = cfg["bot_token"]
+    if not token:
+        return jsonify({"ok": True})
+
     if "callback_query" in update:
         cb = update["callback_query"]
-        cb_id = cb["id"]
-        cb_data = cb.get("data", "")
-        msg = cb.get("message", {})
-        chat_id = msg.get("chat", {}).get("id")
-        msg_id = msg.get("message_id")
-        
-        process_callback_query(token, cb_id, cb_data, chat_id, msg_id, msg.get("text", ""))
+        msg = cb.get("message", {}) or {}
+        process_callback_query(
+            token, cb.get("id", ""), cb.get("data", ""),
+            (msg.get("chat") or {}).get("id"), msg.get("message_id"), msg.get("text", ""),
+        )
     elif "message" in update:
         msg = update["message"]
-        chat_id = msg.get("chat", {}).get("id")
-        text = msg.get("text", "").strip()
-        photo = msg.get("photo")
-        
-        process_message_update(token, chat_id, text, photo, msg.get("message_id"))
-
+        process_message_update(
+            token, (msg.get("chat") or {}).get("id"), (msg.get("text") or "").strip(),
+            msg.get("photo"), msg.get("message_id"),
+        )
     return jsonify({"ok": True})
 
+
 def set_telegram_webhook(url):
-    config = load_config()
-    token = config.get("bot_token")
-    if not token or token == "YOUR_TELEGRAM_BOT_TOKEN":
-        return
-        
-    set_url = f"https://api.telegram.org/bot{token}/setWebhook"
+    cfg = load_config()
+    token = cfg["bot_token"]
+    if not token or not cfg["webhook_secret"]:
+        return {"ok": False, "error": "Bot token or webhook secret missing"}
     try:
-        res = requests.post(set_url, json={"url": url}, timeout=5)
-        if res.ok:
-            print(f"Telegram Webhook successfully set to: {url}")
-    except Exception as e:
-        print(f"Error setting Telegram Webhook: {e}")
+        res = requests.post(
+            "https://api.telegram.org/bot%s/setWebhook" % token,
+            json={
+                "url": url,
+                "secret_token": cfg["webhook_secret"],
+                "allowed_updates": ["message", "callback_query"],
+            },
+            timeout=8,
+        )
+        data = res.json() if res.content else {}
+        return {"ok": bool(data.get("ok")), "description": data.get("description", ""), "webhook_url": url}
+    except Exception as exc:
+        print("Error setting Telegram webhook: %s" % exc)
+        return {"ok": False, "error": "webhook request failed"}
+
+
+# --------------------------------------------------------------------------- error handlers
+@app.errorhandler(413)
+def too_large(_exc):
+    return jsonify({"ok": False, "error": "Request body is too large"}), 413
+
+
+@app.errorhandler(404)
+def not_found(_exc):
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": "Not found"}), 404
+    return jsonify({"ok": False, "error": "Not found"}), 404
+
+
+@app.errorhandler(500)
+def server_error(_exc):
+    return jsonify({"ok": False, "error": "Something went wrong. Please try again."}), 500
+
 
 def send_telegram_notification(order):
     config = load_config()
@@ -633,6 +890,20 @@ def telegram_polling():
         time.sleep(1)
 
 def process_callback_query(token, cb_id, cb_data, chat_id, msg_id, original_text):
+    config = load_config()
+    admin_chat_id = str(config.get("chat_id") or "")
+    is_admin_chat = bool(admin_chat_id) and str(chat_id) == admin_chat_id
+    ADMIN_ACTIONS = (
+        "admin_back", "adminmsg_", "adminview_", "pay_approve_", "pay_reject_",
+        "setcost_", "setdev_", "settoken_", "addbtn_", "btnmode_", "clearbtn_",
+        "approve_", "reject_", "suspend_", "delete_",
+    )
+    if cb_data.startswith(ADMIN_ACTIONS) and not is_admin_chat:
+        requests.post(
+            "https://api.telegram.org/bot%s/answerCallbackQuery" % token,
+            json={"callback_query_id": cb_id, "text": "Not authorized"},
+        )
+        return
     action = ""
     status = ""
     order_id = ""
@@ -643,10 +914,7 @@ def process_callback_query(token, cb_id, cb_data, chat_id, msg_id, original_text
         config = load_config()
         admin_chat_id = config.get("chat_id")
         if str(chat_id) == str(admin_chat_id):
-            if DB._supabase_url():
-                ids = DB._supabase_get("order_ids") or []
-            else:
-                ids = list(DB._load_local_orders().keys())
+            ids = DB.order_ids()
             if not ids:
                 requests.post(f"https://api.telegram.org/bot{token}/editMessageText", json={
                     "chat_id": chat_id, "message_id": msg_id,
@@ -1012,10 +1280,7 @@ def process_message_update(token, chat_id, text, photo, msg_id):
         admin_chat_id = config.get("chat_id")
         if str(chat_id) == str(admin_chat_id):
             DB.delete_pending_action(chat_id)
-            if DB._supabase_url():
-                ids = DB._supabase_get("order_ids") or []
-            else:
-                ids = list(DB._load_local_orders().keys())
+            ids = DB.order_ids()
                 
             if not ids:
                 requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json={"chat_id": chat_id, "text": "📦 <b>لا توجد طلبات نشطة حالياً.</b>", "parse_mode": "HTML"})
@@ -1069,6 +1334,10 @@ def process_message_update(token, chat_id, text, photo, msg_id):
         return
 
     action = pending.get("action")
+    ADMIN_ACTIONS = ("set_cost", "set_developer", "set_token", "admin_send_msg", "addbtn_get_title", "addbtn_get_msg")
+    if action in ADMIN_ACTIONS and str(chat_id) != str(load_config().get("chat_id") or ""):
+        DB.delete_pending_action(chat_id)
+        return
     order_id = pending.get("order_id")
     orig_msg_id = pending.get("original_msg_id")
 
@@ -1579,17 +1848,12 @@ def update_admin_message(token, chat_id, msg_id, order):
             "reply_markup": reply_markup
         })
 
-# Start Telegram Bot Polling Thread as daemon ONLY if NOT on Vercel
-if not os.environ.get("VERCEL"):
-    polling_thread = threading.Thread(target=telegram_polling, daemon=True)
-    polling_thread.start()
-else:
-    print("Vercel Serverless mode: Polling thread disabled. Webhooks will handle updates.")
+
+# Local development only: poll Telegram when there is no public webhook.
+if not ON_VERCEL and os.environ.get("LOCAL_TELEGRAM_POLLING") == "1":
+    threading.Thread(target=telegram_polling, daemon=True).start()
+
 
 if __name__ == "__main__":
-    load_config()
-    print("\n" + "="*50)
-    print("🚀 DIGITAL AGENCY SYSTEM Dev server")
-    print("🌐 Visit: http://127.0.0.1:8000")
-    print("="*50 + "\n")
-    app.run(host="127.0.0.1", port=8000, debug=True)
+    print("codo1 dev server on http://127.0.0.1:8000 (storage=%s)" % Store.backend())
+    app.run(host="127.0.0.1", port=8000, debug=False)

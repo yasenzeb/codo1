@@ -104,9 +104,11 @@ let orderId = null;
 let orderData = null;
 
 // Parse URL Param
+let accessToken = "";
+
 function getOrderIdFromUrl() {
   const params = new URLSearchParams(window.location.search);
-  return params.get("id");
+  return params.get("order") || params.get("id");
 }
 
 // Switch Language
@@ -162,7 +164,8 @@ function initTheme() {
 async function fetchOrder() {
   if (!orderId) return;
   try {
-    const res = await fetch(`/api/order/${orderId}`);
+    const qs = accessToken ? `?t=${encodeURIComponent(accessToken)}` : "";
+    const res = await fetch(`/api/order/${encodeURIComponent(orderId)}${qs}`, { credentials: "same-origin" });
     const mainEl = document.querySelector("main.dash-container");
     const errorEl = document.getElementById("errorView");
     
@@ -201,8 +204,20 @@ async function fetchOrder() {
         if (errorEl) { errorEl.style.display = "flex"; }
         if (typeof lucide !== "undefined") lucide.createIcons();
       }
+    } else if (res.status === 404) {
+      const gate = document.getElementById("authGate");
+      const session = await fetch("/api/admin/session", { credentials: "same-origin" }).then((r) => r.json()).catch(() => ({}));
+      if (gate && !session.authenticated) {
+        if (mainEl) mainEl.style.display = "none";
+        if (errorEl) errorEl.style.display = "none";
+        gate.style.display = "block";
+        const desc = document.getElementById("gateDesc");
+        if (desc) desc.textContent = "اللينك مش صالح أو الطلب اتحذف. لو انت المسؤول، ادخل كلمة المرور.";
+      } else {
+        if (mainEl) mainEl.style.display = "none";
+        if (errorEl) { errorEl.style.display = "flex"; }
+      }
     } else {
-      // 404 or other error - order not found or deleted
       if (mainEl) mainEl.style.display = "none";
       if (errorEl) { errorEl.style.display = "flex"; }
       if (typeof lucide !== "undefined") lucide.createIcons();
@@ -407,19 +422,116 @@ function populateList(elementId, itemsArray) {
 
 // Initialize Dashboard
 document.addEventListener("DOMContentLoaded", () => {
+  const params = new URLSearchParams(window.location.search);
   orderId = getOrderIdFromUrl();
-  if (!orderId) {
-    alert("رقم طلب غير صحيح أو منتهي!");
-    window.location.href = "/";
-    return;
-  }
-  
+  accessToken = params.get("t") || "";
+
   initTheme();
   setLanguage("ar"); // Default to Arabic
-  
-  // Fetch initial details
+
+  const gate = document.getElementById("authGate");
+  const mainEl = document.querySelector("main.dash-container");
+  const errorEl = document.getElementById("errorView");
+
+  function showGate(withIndex) {
+    if (mainEl) mainEl.style.display = "none";
+    if (errorEl) errorEl.style.display = "none";
+    if (gate) gate.style.display = "block";
+    const idx = document.getElementById("adminIndex");
+    if (idx) idx.style.display = withIndex ? "block" : "none";
+    const desc = document.getElementById("gateDesc");
+    if (desc) desc.textContent = withIndex ? "انت مسجل دخول كمسؤول." : "ادخل كلمة المرور لعرض الطلبات.";
+  }
+
+  function showDashboard() {
+    if (gate) gate.style.display = "none";
+    if (mainEl) mainEl.style.display = "";
+    if (errorEl) errorEl.style.display = "none";
+  }
+
+  function showNotFound() {
+    if (gate) gate.style.display = "none";
+    if (mainEl) mainEl.style.display = "none";
+    if (errorEl) errorEl.style.display = "flex";
+  }
+
+  async function loadAdminIndex() {
+    const list = document.getElementById("adminOrderList");
+    if (!list) return;
+    list.innerHTML = "";
+    try {
+      const res = await fetch("/api/admin/orders", { credentials: "same-origin" });
+      if (!res.ok) return;
+      const data = await res.json();
+      (data.orders || []).forEach((row) => {
+        const li = document.createElement("li");
+        const a = document.createElement("a");
+        a.href = `/dashboard.html?order=${encodeURIComponent(row.id)}`;
+        a.style.cssText = "display:block; padding:10px 12px; border:1px solid #d0cac3; border-radius:10px; text-decoration:none; color:#2b211c; font-size:14px;";
+        a.textContent = `${row.business_name || row.id} — ${row.status || ""} (${row.created_at || ""})`;
+        li.appendChild(a);
+        list.appendChild(li);
+      });
+      if (!list.children.length) {
+        const li = document.createElement("li");
+        li.textContent = "لا توجد طلبات بعد.";
+        li.style.cssText = "color:#62584f; font-size:14px;";
+        list.appendChild(li);
+      }
+    } catch (err) {
+      console.error("admin index failed", err);
+    }
+  }
+
+  const loginForm = document.getElementById("loginForm");
+  if (loginForm) {
+    loginForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById("loginError");
+      const password = document.getElementById("loginPassword").value;
+      if (errEl) errEl.style.display = "none";
+      try {
+        const res = await fetch("/api/admin/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({ password }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          if (errEl) { errEl.textContent = data.error || "كلمة المرور غير صحيحة"; errEl.style.display = "block"; }
+          return;
+        }
+        document.getElementById("loginPassword").value = "";
+        if (orderId) { showDashboard(); fetchOrder(); } else { showGate(true); loadAdminIndex(); }
+      } catch (err) {
+        if (errEl) { errEl.textContent = "تعذر الاتصال. حاول تاني."; errEl.style.display = "block"; }
+      }
+    });
+  }
+
+  const logoutBtn = document.getElementById("logoutBtn");
+  if (logoutBtn) {
+    logoutBtn.addEventListener("click", async () => {
+      await fetch("/api/admin/logout", { method: "POST", credentials: "same-origin" });
+      window.location.href = "/";
+    });
+  }
+
+  if (!orderId) {
+    fetch("/api/admin/session", { credentials: "same-origin" })
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.authenticated) { showGate(true); loadAdminIndex(); }
+        else { showGate(false); }
+      })
+      .catch(() => showGate(false));
+    return;
+  }
+
+  showDashboard();
   fetchOrder();
-  
+
   // Poll order status every 2 seconds (dynamic updates)
   setInterval(fetchOrder, 2000);
   
